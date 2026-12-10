@@ -37,6 +37,8 @@ _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = dt.timedelta(hours=1)
 REBOOT_POLL_INTERVAL = 5
 REBOOT_TIMEOUT = 300
+# S1 speakers report no progress, so this covers the download and install too.
+UNMONITORED_UPDATE_TIMEOUT = 900
 
 # Speakers update independently, so "Update all" can run them at the same time.
 PARALLEL_UPDATES = 0
@@ -76,6 +78,7 @@ class SonosUpdateEntity(SonosPollingEntity, UpdateEntity):
         self._attr_unique_id = f"{self.soco.uid}-firmware"
         self._attr_installed_version = speaker.software_version
         self._update_url: str | None = None
+        self._supports_progress = True
         self._speaker_offline = False
 
     @override
@@ -127,6 +130,7 @@ class SonosUpdateEntity(SonosPollingEntity, UpdateEntity):
         self._attr_installed_version = status.installed_version
         self._attr_latest_version = status.latest_version
         self._update_url = status.update_url
+        self._supports_progress = status.supports_progress
 
     @override
     async def async_install(
@@ -139,8 +143,11 @@ class SonosUpdateEntity(SonosPollingEntity, UpdateEntity):
         self.async_write_ha_state()
         try:
             await self.hass.async_add_executor_job(self._begin_update)
-            if await self.hass.async_add_executor_job(self._monitor_update):
-                await self._async_wait_for_reboot()
+            if not self._supports_progress:
+                # S1 speakers install the update without reporting progress.
+                await self._async_wait_for_reboot(UNMONITORED_UPDATE_TIMEOUT)
+            elif await self.hass.async_add_executor_job(self._monitor_update):
+                await self._async_wait_for_reboot(REBOOT_TIMEOUT)
         finally:
             self._attr_in_progress = False
             self._attr_update_percentage = None
@@ -181,12 +188,12 @@ class SonosUpdateEntity(SonosPollingEntity, UpdateEntity):
         self._attr_update_percentage = percent
         self.async_write_ha_state()
 
-    async def _async_wait_for_reboot(self) -> None:
+    async def _async_wait_for_reboot(self, timeout: float) -> None:
         """Wait for the speaker to come back on the new version and reconnect."""
         previous_version = self.installed_version
         rebooted = False
         try:
-            async with asyncio.timeout(REBOOT_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 while True:
                     await asyncio.sleep(REBOOT_POLL_INTERVAL)
                     if not rebooted:

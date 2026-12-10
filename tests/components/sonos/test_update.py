@@ -25,7 +25,9 @@ from homeassistant.helpers.event import async_track_state_change_event
 
 UPDATE_ENTITY = "update.zone_a"
 UPDATE_URL = "http://update.example.com/^97.2-81220"
-UPDATE_AVAILABLE = UpdateStatus("97.1-80312", "97.2-81220", UPDATE_URL)
+UPDATE_AVAILABLE = UpdateStatus("97.1-80312", "97.2-81220", UPDATE_URL, 2)
+S1_UPDATE_URL = "http://update.example.com/^57.23-83121"
+S1_UPDATE_AVAILABLE = UpdateStatus("57.23-74170", "57.23-83121", S1_UPDATE_URL, 1)
 
 
 @pytest.mark.usefixtures("async_autosetup_sonos")
@@ -122,6 +124,65 @@ async def test_install(
     assert state.state == STATE_OFF
     assert state.attributes[ATTR_IN_PROGRESS] is False
     assert state.attributes[ATTR_INSTALLED_VERSION] == "97.2-81220"
+
+
+async def test_install_s1(
+    hass: HomeAssistant,
+    async_setup_sonos: Callable[[], Coroutine[Any, Any, None]],
+    soco: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Test an S1 speaker shows as installing with no percentage."""
+    soco.check_for_update.return_value = S1_UPDATE_AVAILABLE
+    await async_setup_sonos()
+    speaker = config_entry.runtime_data.discovered[soco.uid]
+    states: list[tuple[str, bool, int | None]] = []
+
+    @callback
+    def _record(event: Event[EventStateChangedData]) -> None:
+        state = event.data["new_state"]
+        states.append(
+            (
+                state.state,
+                state.attributes[ATTR_IN_PROGRESS],
+                state.attributes[ATTR_UPDATE_PERCENTAGE],
+            )
+        )
+
+    async_track_state_change_event(hass, UPDATE_ENTITY, _record)
+
+    def _begin(url: str) -> None:
+        speaker.available = False
+        soco.get_speaker_info.return_value = {
+            **soco.get_speaker_info.return_value,
+            "software_version": "57.23-83121",
+        }
+
+    soco.begin_software_update.side_effect = _begin
+
+    with (
+        patch("homeassistant.components.sonos.update.monitor_update") as monitor_update,
+        patch("homeassistant.components.sonos.update.REBOOT_POLL_INTERVAL", 0),
+        patch.object(speaker, "async_subscribe"),
+        patch("homeassistant.components.sonos.speaker.RESUB_COOLDOWN_SECONDS", 0),
+    ):
+        await hass.services.async_call(
+            UPDATE_DOMAIN,
+            SERVICE_INSTALL,
+            {ATTR_ENTITY_ID: UPDATE_ENTITY},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    soco.begin_software_update.assert_called_once_with(S1_UPDATE_URL)
+    monitor_update.assert_not_called()
+    assert (STATE_ON, True, None) in states
+    assert all(percent is None for _, _, percent in states)
+    assert all(state != STATE_UNAVAILABLE for state, _, _ in states)
+    state = hass.states.get(UPDATE_ENTITY)
+    assert state.state == STATE_OFF
+    assert state.attributes[ATTR_IN_PROGRESS] is False
+    assert state.attributes[ATTR_INSTALLED_VERSION] == "57.23-83121"
 
 
 async def test_install_without_progress(
